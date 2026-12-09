@@ -145,12 +145,71 @@ const drop = document.getElementById('drop');
 const predictBtn = document.getElementById('predict');
 const errorBox = document.getElementById('error');
 let selectedFile = null;
+let previewUrl = null;
+let streamlitConnected = false;
+let pendingRequestId = null;
+let maxUploadBytes = Infinity;
+
+// Bridge the original page to the Python model through Streamlit's component API.
+function sendToStreamlit(type, data = {}) {
+  window.parent.postMessage({ isStreamlitMessage: true, type, ...data }, '*');
+}
+
+function updateFrameHeight() {
+  if (streamlitConnected) {
+    sendToStreamlit('streamlit:setFrameHeight', {
+      height: Math.ceil(document.querySelector('.page').getBoundingClientRect().height) + 1
+    });
+  }
+}
+
+function finishPrediction() {
+  pendingRequestId = null;
+  predictBtn.disabled = !selectedFile;
+  fileInput.disabled = false;
+  predictBtn.textContent = 'ทำนาย';
+  updateFrameHeight();
+}
+
+window.addEventListener('message', event => {
+  if (event.source !== window.parent || event.data?.type !== 'streamlit:render') return;
+  streamlitConnected = true;
+  const args = event.data.args;
+  maxUploadBytes = args.max_upload_bytes;
+  document.getElementById('docs-link').classList.add('hidden');
+  const response = args.response;
+  if (pendingRequestId && response?.id === pendingRequestId) {
+    if (response.error) {
+      errorBox.textContent = response.error;
+    } else {
+      showResult(response.result);
+    }
+    finishPrediction();
+  }
+  updateFrameHeight();
+});
+
+if (window.parent !== window) {
+  sendToStreamlit('streamlit:componentReady', { apiVersion: 1 });
+}
+new ResizeObserver(updateFrameHeight).observe(document.querySelector('.page'));
+window.addEventListener('resize', updateFrameHeight);
 
 // Keep the selected image and show its thumbnail and name
 function selectFile(file) {
-  if (!file) return;
+  if (!file || fileInput.disabled) return;
+  if (!['image/png', 'image/jpeg'].includes(file.type)) {
+    errorBox.textContent = 'กรุณาเลือกไฟล์ภาพ JPG หรือ PNG';
+    return;
+  }
+  if (file.size > maxUploadBytes) {
+    errorBox.textContent = 'ไฟล์ใหญ่เกินขนาดที่รองรับ กรุณาลดขนาดไฟล์';
+    return;
+  }
   selectedFile = file;
+  if (previewUrl) URL.revokeObjectURL(previewUrl);
   const url = URL.createObjectURL(file);
+  previewUrl = url;
   document.getElementById('drop-icon').innerHTML = '<img src="' + url + '" alt="">';
   document.getElementById('drop-title').textContent = 'เปลี่ยนภาพ';
   document.getElementById('drop-sub').textContent = file.name;
@@ -168,23 +227,38 @@ fileInput.addEventListener('change', () => selectFile(fileInput.files[0]));
 }));
 drop.addEventListener('drop', ev => selectFile(ev.dataTransfer.files[0]));
 
-// Send the image to POST /predict and show the JSON result
+// Send uploads to Python in Streamlit, or to the API when hosted standalone.
 predictBtn.addEventListener('click', async () => {
-  const form = new FormData();
-  form.append('file', selectedFile);
+  if (!selectedFile || predictBtn.disabled) return;
   predictBtn.disabled = true;
+  fileInput.disabled = true;
   predictBtn.textContent = 'กำลังทำนาย...';
+  errorBox.textContent = '';
   try {
+    if (streamlitConnected) {
+      const image = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result.split(',')[1]);
+        reader.onerror = () => reject(new Error('อ่านไฟล์ภาพไม่สำเร็จ กรุณาเลือกภาพอีกครั้ง'));
+        reader.readAsDataURL(selectedFile);
+      });
+      pendingRequestId = crypto.randomUUID();
+      sendToStreamlit('streamlit:setComponentValue', {
+        dataType: 'json',
+        value: { id: pendingRequestId, filename: selectedFile.name, image }
+      });
+      return;
+    }
+    const form = new FormData();
+    form.append('file', selectedFile);
     const response = await fetch('/predict', { method: 'POST', body: form });
     const data = await response.json();
     if (!response.ok) throw new Error(data.detail || response.status);
     showResult(data);
   } catch (err) {
     errorBox.textContent = 'เกิดข้อผิดพลาด: ' + err.message;
-  } finally {
-    predictBtn.disabled = false;
-    predictBtn.textContent = 'ทำนาย';
   }
+  finishPrediction();
 });
 
 function showResult(data) {
@@ -226,8 +300,9 @@ document.getElementById('again').addEventListener('click', () => {
   document.getElementById('result-view').classList.add('hidden');
   document.getElementById('upload-view').classList.remove('hidden');
   document.getElementById('again').classList.add('hidden');
-  document.getElementById('docs-link').classList.remove('hidden');
+  document.getElementById('docs-link').classList.toggle('hidden', streamlitConnected);
   fileInput.value = '';
+  updateFrameHeight();
 });
 </script>
 </body>
